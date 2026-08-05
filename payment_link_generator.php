@@ -1,5 +1,9 @@
 <?php
 
+if (! defined('ABSPATH')) {
+    exit; // Exit if accessed directly
+}
+
 require_once __DIR__ . '/vendor/autoload.php';
 
 use Jose\Component\Core\AlgorithmManager;
@@ -170,57 +174,70 @@ class PaymentLinkGenerator
     }
 
     /**
-     * Check payment status with AXS API
-     * 
-     * @param string $merchant_link The merchant link
-     * @param string $client_key The client key
-     * @param string $secret_key The secret key
-     * @param string $order_id The order ID to check
-     * @return array|null The payment status response or null if failed
+     * Call the AXS Void or Refund API.
+     *
+     * IMPORTANT: these endpoints are called with HTTP GET (with the encrypted
+     * payload in the ?data= query string), NOT POST. POST hits AXS's internal
+     * auth surface and returns 401. The response body is itself a JWE which we
+     * decrypt with the same secret.
+     *
+     * @param string $apiHost   Base host, e.g. https://merchant.uat.pay.axs.com.sg
+     * @param string $operation 'void' or 'refund'
+     * @param string $clientId  Merchant client ID (used as JWE kid)
+     * @param string $secretKey Merchant secret (JWE shared key)
+     * @param array  $params    ['originalTransactionRef' => ...] (+ 'refundAmount' in cents for refund)
+     * @return array ['success' => bool, 'status' => 'SUCCESS'|'FAIL', 'reason' => string,
+     *                'transactionRef' => string, 'raw' => array|null, 'error' => string]
      */
-    public function checkPaymentStatus($merchant_link, $client_key, $secret_key, $order_id)
+    public function voidOrRefund(string $apiHost, string $operation, string $clientId, string $secretKey, array $params): array
     {
+        $operation = strtolower($operation) === 'refund' ? 'refund' : 'void';
+
         try {
-            // Prepare the request parameters
-            $params = [
-                'clientId' => $client_key,
-                'merchantRef' => $order_id,
-                'timestamp' => time()
-            ];
+            $payload = json_encode($params);
+            $jwe = $this->encryptSensitiveData($payload, 1000, $secretKey, $clientId);
 
-            // Generate signature
-            $signature = $this->generateSignature($params, $secret_key);
-            $params['signature'] = $signature;
+            $url = rtrim($apiHost, '/') . '/bff/api/ext/payment/' . $operation . '?data=' . rawurlencode($jwe);
 
-            // Construct the status check URL
-            $status_url = rtrim($merchant_link, '/') . '/api/v1/payment/status';
-
-            // Make the API request
-            $response = wp_remote_post($status_url, [
-                'headers' => [
-                    'Content-Type' => 'application/json',
-                    'Accept' => 'application/json'
-                ],
-                'body' => json_encode($params),
-                'timeout' => 30
-            ]);
+            // GET, not POST — see note above.
+            $response = wp_remote_get($url, array(
+                'headers' => array('Accept' => '*/*'),
+                'timeout' => 30,
+            ));
 
             if (is_wp_error($response)) {
-                throw new Exception($response->get_error_message());
+                return array('success' => false, 'error' => $response->get_error_message());
             }
 
-            $body = wp_remote_retrieve_body($response);
-            $result = json_decode($body, true);
+            $code = wp_remote_retrieve_response_code($response);
+            $body = trim((string) wp_remote_retrieve_body($response));
 
-            if (!$result || !isset($result['status'])) {
-                throw new Exception('Invalid response from AXS API');
+            if ($code === 401) {
+                return array('success' => false, 'error' => 'AXS returned 401 (Bearer). Ensure the request used GET and the credentials are valid.');
             }
 
-            return $result;
-        } catch (Exception $e) {
-            // Log the error but don't throw it
-            error_log('AXS Payment Status Check Error: ' . $e->getMessage());
-            return null;
+            if ($body === '') {
+                return array('success' => false, 'error' => 'Empty response body from AXS (HTTP ' . $code . ').');
+            }
+
+            // The response body is a JWE compact string — decrypt it.
+            $decrypted = $this->decryptJWE($body, $secretKey);
+            if (empty($decrypted['success'])) {
+                return array('success' => false, 'error' => 'Could not decrypt AXS response: ' . ($decrypted['error'] ?? 'unknown'));
+            }
+
+            $result = $decrypted['payload'];
+            $status = strtoupper((string) ($result['status'] ?? ''));
+
+            return array(
+                'success'        => $status === 'SUCCESS',
+                'status'         => $status,
+                'reason'         => $result['reason'] ?? '',
+                'transactionRef' => $result['transactionRef'] ?? '',
+                'raw'            => $result,
+            );
+        } catch (\Throwable $e) {
+            return array('success' => false, 'error' => $e->getMessage());
         }
     }
 }

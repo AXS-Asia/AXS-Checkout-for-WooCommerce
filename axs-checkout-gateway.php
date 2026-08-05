@@ -7,8 +7,12 @@
  * Author URI: https://axs.com.sg/business/axs-checkout/
  * Developer: AXS Pte Ltd​
  * Developer URI: https://axs.com.sg/business/axs-checkout/
- * Version: 1.0.0
+ * Version: 1.2.4
+ * Requires at least: 6.5
+ * Requires PHP: 8.2
  * Requires Plugins: woocommerce
+ * WC requires at least: 8.2
+ * WC tested up to: 10.9
  * License: GNU General Public License v3.0
  * License URI: http://www.gnu.org/licenses/gpl-3.0.html
  */
@@ -42,6 +46,30 @@ function axs_checkout_add_gateway_class($gateways)
 }
 
 /*
+ * Register support for the WooCommerce Blocks (block-based) checkout, so the
+ * gateway also appears on stores using the default Checkout block — not only
+ * the classic shortcode checkout.
+ *
+ * @since 1.2.0
+ */
+add_action('woocommerce_blocks_loaded', 'axs_checkout_register_blocks_support');
+function axs_checkout_register_blocks_support()
+{
+    if (! class_exists('Automattic\\WooCommerce\\Blocks\\Payments\\Integrations\\AbstractPaymentMethodType')) {
+        return;
+    }
+
+    require_once plugin_dir_path(__FILE__) . 'includes/class-wc-axs-blocks-support.php';
+
+    add_action(
+        'woocommerce_blocks_payment_method_type_registration',
+        function ($payment_method_registry) {
+            $payment_method_registry->register(new WC_AXS_Blocks_Support());
+        }
+    );
+}
+
+/*
  * The class itself, please note that it is inside plugins_loaded action hook
  */
 add_action('plugins_loaded', 'axs_checkout_init_gateway_class');
@@ -64,6 +92,16 @@ function axs_checkout_init_gateway_class()
     {
 
         /**
+         * Whether the gateway is running in test (sandbox) mode.
+         *
+         * Declared explicitly to avoid PHP 8.2 "dynamic property" deprecation
+         * notices (which become fatal errors in PHP 9.0).
+         *
+         * @var bool
+         */
+        protected $testmode = false;
+
+        /**
          * Class constructor
          *
          * @since 1.0.0
@@ -77,10 +115,9 @@ function axs_checkout_init_gateway_class()
             $this->method_title = 'AXS Checkout for WooCommerce​';
             $this->method_description = 'Enables seamless and secure payments for credit/debit cards, QR (local and foreign wallets), Apple Pay and more.'; // will be displayed on the options page
 
-            // gateways can support subscriptions, refunds, saved payment methods,
-            // but in this tutorial we begin with simple payments
             $this->supports = array(
-                'products'
+                'products',
+                'refunds',
             );
 
             // Method with all the options fields
@@ -92,8 +129,6 @@ function axs_checkout_init_gateway_class()
             $this->description = $this->get_option('description');
             $this->enabled = $this->get_option('enabled');
             $this->testmode = 'yes' === $this->get_option('testmode');
-            $this->private_key = $this->testmode ? $this->get_option('test_private_key') : $this->get_option('private_key');
-            $this->publishable_key = $this->testmode ? $this->get_option('test_publishable_key') : $this->get_option('publishable_key');
 
             // This action hook saves the settings
             add_action('woocommerce_update_options_payment_gateways_' . $this->id, array($this, 'process_admin_options'));
@@ -103,8 +138,98 @@ function axs_checkout_init_gateway_class()
 
             // You can also register a webhook here
             add_action('woocommerce_api_axs_checkout', array($this, 'webhook'));
+
+            // Show whether a reversal will be a Void (same-day, SGT) or Refund
+            // on the order admin screen, so the merchant knows before clicking.
+            // Rendered as a hidden template here; admin JS moves it into the
+            // refund panel, under the amount/reason fields.
+            add_action('woocommerce_admin_order_data_after_order_details', array($this, 'render_refund_operation_notice'));
+            add_action('admin_enqueue_scripts', array($this, 'enqueue_admin_refund_notice'));
         }
 
+        /**
+         * On the order admin screen, show whether a full reversal right now
+         * would be a Void (same calendar day in SGT) or a Refund (after that).
+         *
+         * The notice is rendered here as a HIDDEN template. The refund fields
+         * ("Refund amount" / "Reason for refund") live inside WooCommerce's
+         * refund panel, which is injected/toggled by WooCommerce's own JS and
+         * has no server-side hook to render into. Admin JS
+         * (admin-refund-notice.js) moves this notice into that panel, under the
+         * input fields, when the merchant opens it.
+         *
+         * @param WC_Order $order
+         * @since 1.2.0
+         */
+        public function render_refund_operation_notice($order)
+        {
+            if (! $order instanceof WC_Order) {
+                return;
+            }
+
+            // Only relevant for orders paid through this gateway that have an AXS ref.
+            if ($order->get_payment_method() !== $this->id || ! $order->get_meta('_axs_transaction_ref')) {
+                return;
+            }
+
+            // Only meaningful while the order is in a reversible/paid state.
+            if (! in_array($order->get_status(), array('processing', 'completed', 'on-hold'), true)) {
+                return;
+            }
+
+            if ($this->is_qr_payment($order)) {
+                $msg = '<strong>Not available</strong> — AXS does not support void/refund for QR payments ('
+                    . esc_html($order->get_meta('_axs_payment_scheme'))
+                    . '). Use "Refund manually" to record the refund and reimburse the customer outside AXS.';
+            } else {
+                $op = $this->get_refund_operation_label($order);
+                $msg = ('Void' === $op)
+                    ? '<strong>Void</strong> (same-day, Singapore time). Full refunds processed on the same day (Singapore Time, SGT) will be treated as void transactions. Partial refunds can only be processed from the following day onwards.'
+                    : '<strong>Refund</strong> (after same-day, Singapore time). Both full and partial refunds are supported for up to 30 days from the transaction date (Singapore Time, SGT).';
+            }
+
+            // Hidden template — admin JS clones this into the refund panel.
+            echo '<div id="axs-refund-op-notice-template" style="display:none;">'
+                . '<p class="form-field form-field-wide axs-refund-op-notice" style="margin-top:10px;padding:8px;background:#f0f6fc;border-left:3px solid #2271b1;">'
+                . wp_kses_post($msg)
+                . '</p>'
+                . '</div>';
+        }
+
+        /**
+         * Enqueue the admin JS that moves the reversal notice into the refund
+         * panel. Only on the WooCommerce order edit screen (classic + HPOS).
+         *
+         * @param string $hook Current admin page hook suffix.
+         * @since 1.2.2
+         */
+        public function enqueue_admin_refund_notice($hook)
+        {
+            // Classic post-based order edit: post.php / post-new.php with the
+            // shop_order post type. HPOS: the WooCommerce "wc-orders" page.
+            $is_classic_order = in_array($hook, array('post.php', 'post-new.php'), true)
+                && isset($_GET['post'])
+                && 'shop_order' === get_post_type((int) wp_unslash($_GET['post']));
+            $is_hpos_order = false !== strpos((string) $hook, 'wc-orders');
+
+            if (! $is_classic_order && ! $is_hpos_order) {
+                return;
+            }
+
+            // Cache-bust on file mtime (same convention as the blocks script),
+            // falling back to the plugin version.
+            $path    = plugin_dir_path(__FILE__) . 'assets/js/admin-refund-notice.js';
+            $version = file_exists($path) ? (string) filemtime($path) : '1.2.2';
+
+            wp_enqueue_script(
+                'axs-admin-refund-notice',
+                plugin_dir_url(__FILE__) . 'assets/js/admin-refund-notice.js',
+                array('jquery'),
+                $version,
+                true
+            );
+        }
+        
         /**
          * Plugin options
          *
@@ -257,6 +382,13 @@ function axs_checkout_init_gateway_class()
             // we need it to get any order detailes
             $order = wc_get_order($order_id);
 
+            if (! $order) {
+                wc_add_notice('Order not found. Please try again.', 'error');
+                return array(
+                    'result' => 'fail'
+                );
+            }
+
             // Get the appropriate keys based on test mode
             $is_test_mode = 'yes' === $this->get_option('testmode');
             $merchant_link = $is_test_mode ? $this->get_option('test_merchant_link') : $this->get_option('merchant_link');
@@ -270,18 +402,45 @@ function axs_checkout_init_gateway_class()
             // Prepare payment parameters
             $params = [
                 'clientId' => $client_key,
-                'amount' => (int)($order->get_total() * 100), // Convert to cents by multiplying by 100
+                // Convert to cents. Round the scaled value rather than casting it:
+                // a bare (int) cast truncates, and floats like 2.01 * 100 evaluate to
+                // 200.99999999999997, which would be sent as 200 instead of 201.
+                'amount' => (int) round( (float) $order->get_total() * 100 ),
                 'currency' => $order->get_currency(),
                 'merchantRef' => $order->get_id(),
                 'successUrl' => $order->get_checkout_order_received_url(),
-                'failUrl' => $order->get_checkout_order_received_url(),
+                // Send failed payments back to the order-pay page so the customer can
+                // immediately retry, rather than to the order-received (thank-you) page.
+                'failUrl' => $order->get_checkout_payment_url(),
                 'webhookUrl' => home_url('/wc-api/axs_checkout'),
                 'expiry' => 300 // 5 minutes expiry
             ];
 
 
             // Generate payment link
-            $payment_link = $generator->generatePaymentLink($merchant_link, $client_key, $secret_key, $params);
+            try {
+                $payment_link = $generator->generatePaymentLink($merchant_link, $client_key, $secret_key, $params);
+            } catch (\Throwable $exception) {
+                $this->log_data('payment-link-error', array(
+                    'order_id' => $order_id,
+                    'error' => $exception->getMessage(),
+                ));
+                wc_add_notice('Payment initialization failed. Please try again.', 'error');
+                return array(
+                    'result' => 'fail'
+                );
+            }
+
+            if (empty($payment_link)) {
+                $this->log_data('payment-link-error', array(
+                    'order_id' => $order_id,
+                    'error' => 'Empty payment link returned by generator.',
+                ));
+                wc_add_notice('Payment initialization failed. Please try again.', 'error');
+                return array(
+                    'result' => 'fail'
+                );
+            }
 
             // Store payment link in order meta for reference
             $order->update_meta_data('_axs_payment_link', $payment_link);
@@ -300,12 +459,229 @@ function axs_checkout_init_gateway_class()
         }
 
         /**
+         * Resolve the AXS API host used for Void/Refund, based on test/live mode.
+         *
+         * These are AXS's fixed endpoints and differ from the merchant Payment Link
+         * host. Overridable via the `axs_checkout_api_host` filter.
+         *
+         * @return string Base host, no trailing slash.
+         */
+        protected function get_api_host()
+        {
+            $host = $this->testmode
+                ? 'https://merchant.uat.pay.axs.com.sg'
+                : 'https://merchant.axsasia.com';
+
+            return apply_filters('axs_checkout_api_host', $host, $this->testmode);
+        }
+
+        /**
+         * Whether the order was paid on the same calendar day as today, in
+         * Singapore time (Asia/Singapore).
+         *
+         * AXS's Void eligibility is judged in SGT — a payment at 11pm SGT is
+         * still "today" in SGT but "yesterday" in UTC, so we must NOT use the
+         * store's WP timezone or UTC here.
+         *
+         * @param WC_Order $order
+         * @return bool
+         */
+        protected function is_same_day_sgt($order)
+        {
+            $sgt       = new DateTimeZone('Asia/Singapore');
+            $paid_date = $order->get_date_paid() ? $order->get_date_paid() : $order->get_date_created();
+            if (! $paid_date) {
+                return false;
+            }
+
+            $paid_day = $paid_date->setTimezone($sgt)->format('Y-m-d');
+            $today    = (new DateTime('now', $sgt))->format('Y-m-d');
+
+            return $paid_day === $today;
+        }
+
+        /**
+         * Whether the order was paid with a QR scheme (PayNow, Alipay+, WeChat Pay).
+         *
+         * AXS does not support Void or Refund for QR payments — reversals for
+         * these must be handled outside AXS. Detection uses the paymentScheme
+         * reported by the AXS webhook (stored as `_axs_payment_scheme`).
+         *
+         * The scheme values match AXS's documented webhook enum (VISA /
+         * MASTERCARD / PAYNOW / ALIPAY / WECHATPAY); PAYNOW is also verified
+         * from a real UAT webhook. Adjustable via the `axs_checkout_qr_schemes`
+         * filter. Orders paid before this meta existed return false here and
+         * fall through to AXS's own API rejection.
+         *
+         * @param WC_Order $order
+         * @return bool
+         * @since 1.2.1
+         */
+        protected function is_qr_payment($order)
+        {
+            $scheme = strtoupper((string) $order->get_meta('_axs_payment_scheme'));
+            if ('' === $scheme) {
+                return false;
+            }
+
+            $qr_schemes = apply_filters('axs_checkout_qr_schemes', array(
+                'PAYNOW',
+                'ALIPAY',
+                'WECHATPAY',
+            ));
+
+            return in_array($scheme, array_map('strtoupper', (array) $qr_schemes), true);
+        }
+
+        /**
+         * Hide the "Refund via AXS Checkout" button for QR-paid orders, since
+         * AXS cannot process a void/refund for them. WooCommerce's "Refund
+         * manually" button remains available for bookkeeping; the merchant
+         * reimburses the customer outside AXS.
+         *
+         * @param WC_Order $order
+         * @return bool
+         * @since 1.2.1
+         */
+        public function can_refund_order($order)
+        {
+            if ($order && $this->is_qr_payment($order)) {
+                return false;
+            }
+
+            return parent::can_refund_order($order);
+        }
+
+        /**
+         * The AXS operation that a FULL reversal of this order would use right now:
+         * "Void" if same-day (SGT), otherwise "Refund".
+         *
+         * Used to label the action in the admin so the merchant sees clearly
+         * whether clicking refund will Void or Refund. (Partial amounts are
+         * always Refund, but the order-level indicator reflects the full-reversal
+         * case, which is what "same-day" governs.)
+         *
+         * @param WC_Order $order
+         * @return string 'Void' or 'Refund'
+         */
+        public function get_refund_operation_label($order)
+        {
+            return $this->is_same_day_sgt($order) ? 'Void' : 'Refund';
+        }
+
+        /**
+         * Process a refund from the WooCommerce order screen.
+         *
+         * Chooses Void vs Refund automatically:
+         *  - Same calendar day (SGT) AND full amount  -> Void
+         *  - Otherwise (later day, or partial amount) -> Refund
+         *
+         * @param int        $order_id
+         * @param float|null $amount
+         * @param string     $reason
+         * @return bool|WP_Error  true on success, WP_Error on failure.
+         *
+         * @since 1.2.0
+         */
+        public function process_refund($order_id, $amount = null, $reason = '')
+        {
+            $order = wc_get_order($order_id);
+            if (!$order) {
+                return new WP_Error('axs_refund_error', 'Order not found.');
+            }
+
+            $original_transaction_ref = $order->get_meta('_axs_transaction_ref');
+            if (empty($original_transaction_ref)) {
+                return new WP_Error('axs_refund_error', 'No AXS transaction reference found for this order; cannot refund.');
+            }
+
+            // AXS does not support Void/Refund for QR payments at all. Reject
+            // locally with a clear message instead of a cryptic AXS API error.
+            if ($this->is_qr_payment($order)) {
+                return new WP_Error('axs_refund_error', 'AXS does not support void/refund for QR payments (e.g. PayNow, Alipay+, WeChat Pay). Use "Refund manually" to record the refund, and reimburse the customer outside AXS.');
+            }
+
+            if ($amount === null || $amount <= 0) {
+                return new WP_Error('axs_refund_error', 'Refund amount must be greater than zero.');
+            }
+
+            // Credentials for the active mode.
+            $is_test_mode = 'yes' === $this->get_option('testmode');
+            $client_key = $is_test_mode ? $this->get_option('test_client_key') : $this->get_option('client_key');
+            $secret_key = $is_test_mode ? $this->get_option('test_Secret_key') : $this->get_option('Secret_key');
+
+            if (empty($client_key) || empty($secret_key)) {
+                return new WP_Error('axs_refund_error', 'AXS credentials are not configured.');
+            }
+
+            $order_total   = (float) $order->get_total();
+            $amount        = (float) $amount;
+            $is_full       = (int) round($amount * 100) >= (int) round($order_total * 100);
+            $is_same_day   = $this->is_same_day_sgt($order);
+
+            // On the payment day (SGT) the only reversal AXS offers is a Void,
+            // and Void is full-amount only — the Refund API rejects same-day
+            // transactions. Reject a same-day partial locally, before any API
+            // call, with a message that explains what to do instead.
+            if ($is_same_day && ! $is_full) {
+                return new WP_Error('axs_refund_error', 'Partial refunds are unavailable on the day of payment (Singapore Time, SGT). Same-day transactions can only be voided in full. Please retry the partial refund from the following day onwards.');
+            }
+
+            // Void applies only to a same-day (SGT) FULL reversal; otherwise Refund.
+            $use_void = ($is_same_day && $is_full);
+
+            $generator = new PaymentLinkGenerator();
+            $api_host  = $this->get_api_host();
+
+            if ($use_void) {
+                $params = array('originalTransactionRef' => $original_transaction_ref);
+                $result = $generator->voidOrRefund($api_host, 'void', $client_key, $secret_key, $params);
+                $op_label = 'Void';
+            } else {
+                // refundAmount is a STRING in CENTS.
+                $params = array(
+                    'originalTransactionRef' => $original_transaction_ref,
+                    'refundAmount'           => (string) ((int) round($amount * 100)),
+                );
+                $result = $generator->voidOrRefund($api_host, 'refund', $client_key, $secret_key, $params);
+                $op_label = 'Refund';
+            }
+
+            if (empty($result['success'])) {
+                $message = !empty($result['reason'])
+                    ? $result['reason']
+                    : (!empty($result['error']) ? $result['error'] : 'Unknown error.');
+                $this->log_data('refund-error', array(
+                    'order_id'  => $order_id,
+                    'operation' => $op_label,
+                    'amount'    => $amount,
+                    'result'    => $result,
+                ));
+                $order->add_order_note(sprintf('AXS Checkout %s failed: %s', $op_label, $message));
+                return new WP_Error('axs_refund_error', sprintf('AXS %s failed: %s', $op_label, $message));
+            }
+
+            $order->add_order_note(sprintf(
+                'AXS Checkout %s successful. Amount: %s. AXS %s ref: %s. Reason: %s',
+                $op_label,
+                wc_price($amount),
+                $op_label,
+                $result['transactionRef'] !== '' ? $result['transactionRef'] : 'N/A',
+                $reason !== '' ? $reason : 'N/A'
+            ));
+
+            return true;
+        }
+
+        /**
          * Webhook
          *
          * @since 1.0.0
          */
         public function webhook()
         {
+            $raw_input = file_get_contents('php://input');
+
             // Prepare webhook request data for logging
             $request_url = (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on' ? "https" : "http") . "://$_SERVER[HTTP_HOST]$_SERVER[REQUEST_URI]";
             $webhook_data = [
@@ -314,7 +690,7 @@ function axs_checkout_init_gateway_class()
                 'content_type' => $_SERVER['CONTENT_TYPE'] ?? 'N/A',
                 'get_data' => $_GET ?? [],
                 'post_data' => $_POST ?? [],
-                'raw_input' => file_get_contents('php://input')
+                'raw_input' => $raw_input
             ];
 
             // Log webhook request data using the new function
@@ -327,14 +703,46 @@ function axs_checkout_init_gateway_class()
             $is_test_mode = 'yes' === $this->get_option('testmode');
             $secret_key = $is_test_mode ? $this->get_option('test_Secret_key') : $this->get_option('Secret_key');
 
-            // First extract JWE token from the payment link URL
-            $jweToken = $generator->extractJWEFromPaymentLink($request_url);
+            // Extract the token from common webhook formats before falling back to the URL query.
+            $jweToken = null;
+
+            if (isset($_REQUEST['data']) && is_string($_REQUEST['data'])) {
+                $jweToken = wp_unslash($_REQUEST['data']);
+            }
+
+            if (! $jweToken && ! empty($raw_input)) {
+                $decoded_body = json_decode($raw_input, true);
+                if (json_last_error() === JSON_ERROR_NONE && is_array($decoded_body) && isset($decoded_body['data']) && is_string($decoded_body['data'])) {
+                    $jweToken = $decoded_body['data'];
+                }
+            }
+
+            if (! $jweToken && ! empty($raw_input)) {
+                $body_params = array();
+                parse_str($raw_input, $body_params);
+                if (isset($body_params['data']) && is_string($body_params['data'])) {
+                    $jweToken = $body_params['data'];
+                }
+            }
+
+            if (! $jweToken) {
+                $jweToken = $generator->extractJWEFromPaymentLink($request_url);
+            }
 
             // $this->log_data('secret_key', $secret_key);
 
             if ($jweToken) {
                 // Now decrypt the extracted JWE token
-                $decrypted_data = $generator->decryptJWE($jweToken, $secret_key);
+                try {
+                    $decrypted_data = $generator->decryptJWE($jweToken, $secret_key);
+                } catch (\Throwable $exception) {
+                    $this->log_data('webhook-error', array(
+                        'error' => 'Decryption threw an exception',
+                        'details' => $exception->getMessage(),
+                    ));
+                    status_header(500);
+                    exit('Decryption exception');
+                }
 
                 // Log decrypted data
                 // $this->log_data('webhook-decrypted', $decrypted_data);
@@ -349,24 +757,110 @@ function axs_checkout_init_gateway_class()
                     // Get the order
                     $order = wc_get_order($decrypted_data['payload']['merchantRef']);
                     if (!$order) {
-                        status_header(404);
-                        exit('Order not found');
+                        $this->log_data('webhook-missing-order', array(
+                            'merchantRef' => $decrypted_data['payload']['merchantRef'],
+                        ));
+                        status_header(200);
+                        exit('Order not found - acknowledged');
                     }
 
                     // Verify the payment status
                     if (isset($decrypted_data['payload']['status'])) {
                         switch ($decrypted_data['payload']['status']) {
                             case 'SUCCESS':
-                                // Payment successful
-                                $order->payment_complete($decrypted_data['payload']['transactionRef'] ?? '');
+                                // Defence in depth: never mark an order paid on status alone.
+                                // Confirm the processor response code, then that the amount and
+                                // currency AXS reports actually match this order before completing.
+                                $payload = $decrypted_data['payload'];
+
+                                // 0) Idempotency: if the order is already paid, don't process
+                                //    this SUCCESS again (AXS may retry webhook delivery).
+                                if ($order->is_paid()) {
+                                    $order->add_order_note('AXS Checkout sent SUCCESS for an order already marked paid — ignored (duplicate webhook).');
+                                    break;
+                                }
+
+                                // 1) Processor response code must not indicate a failure.
+                                //    Card schemes send ISO 8583 codes: "00" = approved, "85" =
+                                //    approved for a zero-value amount. QR schemes (e.g. PayNow)
+                                //    send an EMPTY responseCode on success, so an empty/missing
+                                //    code is acceptable. A non-empty code outside the approved
+                                //    set is an anomaly: hold the order for manual review — AXS
+                                //    still reported SUCCESS, so never mark it failed here.
+                                $response_code = isset($payload['responseCode']) ? trim((string) $payload['responseCode']) : '';
+                                if ($response_code !== '' && !in_array($response_code, array('00', '85'), true)) {
+                                    $this->log_data('webhook-rejected', array(
+                                        'reason' => 'Unexpected responseCode on SUCCESS status',
+                                        'responseCode' => $response_code,
+                                        'merchantRef' => $payload['merchantRef'] ?? '',
+                                    ));
+                                    $order->update_status('on-hold', 'AXS Checkout reported SUCCESS but with unexpected response code ' . $response_code . ' — order held for manual review.');
+                                    break;
+                                }
+
+                                // 2) Currency must match the order.
+                                $axs_currency = isset($payload['currency']) ? strtoupper((string) $payload['currency']) : '';
+                                if ($axs_currency !== strtoupper($order->get_currency())) {
+                                    $this->log_data('webhook-rejected', array(
+                                        'reason' => 'Currency mismatch',
+                                        'expected' => $order->get_currency(),
+                                        'received' => $axs_currency,
+                                        'merchantRef' => $payload['merchantRef'] ?? '',
+                                    ));
+                                    $order->update_status('on-hold', 'AXS Checkout payment held: currency mismatch (expected ' . $order->get_currency() . ', received ' . $axs_currency . ').');
+                                    break;
+                                }
+
+                                // 3) Amount must match the order. AXS sends the webhook amount as a
+                                //    decimal-dollar STRING (e.g. "10.79") — NOT cents. Compare in
+                                //    integer cents to avoid float-precision issues.
+                                $received_cents = (int) round(floatval($payload['amount'] ?? 0) * 100);
+                                $expected_cents = (int) round(floatval($order->get_total()) * 100);
+                                if ($received_cents !== $expected_cents) {
+                                    $this->log_data('webhook-rejected', array(
+                                        'reason' => 'Amount mismatch',
+                                        'expected_cents' => $expected_cents,
+                                        'received_cents' => $received_cents,
+                                        'raw_received' => $payload['amount'] ?? null,
+                                        'merchantRef' => $payload['merchantRef'] ?? '',
+                                    ));
+                                    $order->update_status('on-hold', sprintf(
+                                        'AXS Checkout payment held: amount mismatch (expected %s, received %s).',
+                                        wc_price($expected_cents / 100),
+                                        wc_price($received_cents / 100)
+                                    ));
+                                    break;
+                                }
+
+                                // All checks passed — complete the payment.
+                                $transaction_ref = $payload['transactionRef'] ?? '';
+                                // Persist the AXS transaction ref so refunds/voids can reference it later.
+                                if (!empty($transaction_ref)) {
+                                    $order->update_meta_data('_axs_transaction_ref', $transaction_ref);
+                                }
+                                // Persist the payment scheme: void/refund availability depends on
+                                // it (AXS does not support void/refund for QR schemes).
+                                $payment_scheme = isset($payload['paymentScheme']) ? strtoupper(trim((string) $payload['paymentScheme'])) : '';
+                                if ($payment_scheme !== '') {
+                                    $order->update_meta_data('_axs_payment_scheme', $payment_scheme);
+                                }
+                                $order->save();
+                                $order->payment_complete($transaction_ref);
                                 $order->add_order_note(sprintf(
                                     'AXS Checkout payment completed successfully. Amount: %s %s. Transaction ID: %s',
-                                    $decrypted_data['payload']['amount'] ?? 'N/A',
-                                    $decrypted_data['payload']['currency'] ?? 'N/A',
-                                    $decrypted_data['payload']['transactionRef'] ?? 'N/A'
+                                    $payload['amount'] ?? 'N/A',
+                                    $payload['currency'] ?? 'N/A',
+                                    $transaction_ref !== '' ? $transaction_ref : 'N/A'
                                 ));
                                 break;
                             case 'DECLINED':
+                                // Idempotency: a DECLINED arriving after the order was paid
+                                // (out-of-order or duplicate delivery) must never flip a paid
+                                // order back to failed.
+                                if ($order->is_paid()) {
+                                    $order->add_order_note('AXS Checkout sent DECLINED for an order already marked paid — ignored (out-of-order or duplicate webhook).');
+                                    break;
+                                }
                                 // Payment failed
                                 $order->update_status('failed', 'AXS Checkout payment failed.');
                                 $order->add_order_note(sprintf(
@@ -377,14 +871,17 @@ function axs_checkout_init_gateway_class()
                                 ));
                                 break;
                             case 'EXPIRED':
-                                // Payment cancelled
-                                //$order->update_status('cancelled', 'AXS Checkout payment was expired.');
-                                //$order->add_order_note(sprintf(
-                                //    'AXS Checkout payment was expired by customer. Amount: %s %s. Transaction ID: %s',
-                                //    $decrypted_data['payload']['amount'] ?? 'N/A',
-                                //    $decrypted_data['payload']['currency'] ?? 'N/A',
-                                //    $decrypted_data['payload']['transactionRef'] ?? 'N/A'
-                                //));
+                                // The payment attempt expired without completing. Leave the order
+                                // in its current (pending) state so the customer can retry — do NOT
+                                // cancel or fail it (an expiry is not a definitive failure). We only
+                                // add a note for merchant visibility. This mirrors how modern
+                                // gateways (e.g. Stripe) treat an expired checkout session.
+                                $order->add_order_note(sprintf(
+                                    'AXS Checkout payment attempt expired before completion; order left pending for retry. Amount: %s %s. Transaction ID: %s',
+                                    $decrypted_data['payload']['amount'] ?? 'N/A',
+                                    $decrypted_data['payload']['currency'] ?? 'N/A',
+                                    $decrypted_data['payload']['transactionRef'] ?? 'N/A'
+                                ));
                                 break;
                             default:
                                 // Unknown status
@@ -396,13 +893,23 @@ function axs_checkout_init_gateway_class()
                         status_header(200);
                         exit('Webhook processed successfully');
                     }
+
+                    status_header(400);
+                    exit('Missing payment status');
                 } else {
                     // Log decryption error
-                    // $this->log_data('webhook-error', ['error' => 'Decryption failed', 'details' => $decrypted_data]);
+                    $this->log_data('webhook-error', array(
+                        'error' => 'Decryption failed',
+                        'details' => $decrypted_data,
+                    ));
+                    status_header(500);
+                    exit('Decryption failed');
                 }
             } else {
                 // Log extraction error
                 $this->log_data('webhook-error', ['error' => 'Could not extract JWE token from payment link']);
+                status_header(400);
+                exit('Missing JWE token');
             }
         }
     }

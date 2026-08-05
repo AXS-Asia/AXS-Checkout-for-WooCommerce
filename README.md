@@ -13,8 +13,8 @@ Easily accept secure online payments with the AXS Checkout plugin for WooCommerc
 ## Requirements
 
 - PHP 8.2 or higher
-- WordPress 5.0 or higher
-- WooCommerce 5.0 or higher
+- WordPress 6.5 or higher
+- WooCommerce 8.2 or higher (tested up to 10.9)
 
 
 ## Prerequisites
@@ -69,12 +69,7 @@ You will need these details when configuring the plugin.
 
 ![pre-img](https://axs.com.sg/wp-content/uploads/2025/10/woo_plugin_7.webp "pre-7")
 
-2. Find **AXS Checkout** in the list and click **Manage**.
-
-3. Fill in the following fields using the credentials from your AXS Merchant Portal:
-    - **Payment Link**
-    - **Client ID**
-    - **Secret Key**
+Once configured, customers will be able to pay using AXS Checkout during the checkout process that supports various payment methods.
 
 ![pre-img](https://axs.com.sg/wp-content/uploads/2025/10/woo_plugin_8.webp "pre-8")
 
@@ -88,6 +83,16 @@ You will need these details when configuring the plugin.
 ## 🎉 You’re All Set!
 
 Your WooCommerce store is now ready to accept payments using AXS Checkout. Whether you're testing or going live, we’ve got you covered.
+
+## Refunds & Voids
+
+Refunds are issued from the WooCommerce order screen (**Order → Refund → Refund via AXS Checkout**). The plugin automatically picks the correct AXS operation and shows which one applies in a notice in the refund panel, just below the **Refund amount** and **Reason for refund** fields:
+
+- **Same day as payment (Singapore time):** a **full** refund is processed as an AXS **Void**. Partial refunds are not possible on the payment day — they become available from the next day.
+- **After the payment day:** processed as an AXS **Refund**. Full and partial refunds are supported, up to 30 days after payment. Multiple partial refunds are allowed up to the original amount.
+- **QR payments (PayNow, Alipay, WeChat Pay):** AXS does not support void/refund for QR payments, so the "Refund via AXS Checkout" option is not offered for these orders. Use WooCommerce's **Refund manually** to record the refund and reimburse the customer outside AXS. Developers can adjust which payment schemes are treated as QR via the `axs_checkout_qr_schemes` filter.
+
+The payment scheme reported by AXS (e.g. `VISA`, `MASTERCARD`, `PAYNOW`) is stored on the order in the `_axs_payment_scheme` meta field.
 
 
 ## Terms & Conditions

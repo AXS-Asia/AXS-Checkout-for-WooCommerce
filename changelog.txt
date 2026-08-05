@@ -1,5 +1,50 @@
 *** AXS Checkout Gateway for WooCommerce Changelog ***
 
+2026-07-30 - version 1.2.4
+- remove the "AXS reversal type:" label from the reversal notice in the refund panel; each message now begins directly with the outcome ("Void", "Refund", or "Not available")
+- no change to refund or void behaviour, or to when a reversal is treated as a Void rather than a Refund
+
+2026-07-21 - version 1.2.3
+- fix: some order totals were sent to AXS one cent short (for example a $2.01 order was charged $2.00, and $4.02 was charged $4.01) — the conversion from dollars to cents truncated instead of rounding, so any total whose cents value cannot be represented exactly as a decimal fraction lost a cent
+- the amount sent at checkout now matches the WooCommerce order total exactly for every total; this also aligns checkout with the refund and webhook amount handling, which already rounded correctly
+
+2026-07-16 - version 1.2.2
+- move the reversal (Void/Refund) notice into the refund panel, directly below the "Refund amount" and "Reason for refund" fields, so the merchant sees it while entering the refund
+- reword the reversal notices and the same-day partial-refund message for clarity (no change to when a reversal is a Void vs a Refund)
+
+2026-07-09 - version 1.2.1
+- fix: successful QR payments (e.g. PayNow) were marked as failed — QR schemes report an empty processor response code on success, which the response-code check introduced in 1.2.0 wrongly rejected
+- never mark an order failed on a SUCCESS webhook: an unexpected non-empty response code now places the order on hold for manual review instead
+- store the payment scheme reported by AXS on the order (order meta _axs_payment_scheme)
+- disable refunds via AXS for QR-paid orders (PayNow, Alipay, WeChat Pay) — AXS does not support void/refund for QR payments; WooCommerce's "Refund manually" option remains for bookkeeping (scheme list filterable via axs_checkout_qr_schemes)
+- reject same-day partial refunds locally with a clear message — AXS supports only a full-amount Void on the payment day (Singapore time); partial refunds are available from the next day
+- webhook idempotency: ignore duplicate SUCCESS webhooks, and ignore a DECLINED webhook arriving after an order is already paid
+- update the order-screen reversal notice to cover QR (reversal not available via AXS) and the same-day partial restriction
+
+2026-06-30 - version 1.2.0
+- add support for the WooCommerce block-based checkout (gateway now appears on stores using the default Checkout block, not only the classic checkout)
+- add refund and void support from the WooCommerce order screen (same-day full reversal uses Void, otherwise Refund; partial refunds supported)
+- verify the payment amount and currency in the webhook before marking an order paid
+- require a successful processor response code before completing payment
+- redirect failed payments back to the checkout/pay page so customers can retry
+- on an EXPIRED payment, leave the order pending for retry and add an order note (no longer cancels the order)
+- fix PHP 8.2 deprecation: declare the $testmode property instead of creating it dynamically (prevents fatal errors on PHP 9.0)
+- remove unused private/publishable key settings carried over from the gateway template
+- remove dead, non-functional payment-status check method
+- security: block direct access to the payment link generator file and add directory-index files to prevent directory listing
+- declare supported versions: PHP 8.2+, WordPress 6.5+, WooCommerce 8.2+ (tested up to 10.9)
+
+
+2026-04-17 - version 1.1.0
+- validate WooCommerce order before starting payment processing
+- handle payment link generation exceptions and empty responses
+- avoid saving or redirecting with an invalid payment link
+- improve webhook JWE token extraction from query, request params, and body
+- return explicit webhook responses for missing token, missing status, and decryption failure
+- acknowledge missing-order webhook callbacks while logging the incident
+- add documentation summarizing implemented fixes and issue coverage
+
+
 2025-06-29 - version 1.0.0
 * Initial release of AXS Checkout Gateway for WooCommerce
 * Added AXS Checkout icon for the payment
