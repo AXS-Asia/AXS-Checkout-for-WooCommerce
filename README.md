@@ -12,9 +12,12 @@ Easily accept secure online payments with the AXS Checkout plugin for WooCommerc
 
 ## Requirements
 
-- PHP 8.2 or higher
+- PHP 8.2 or higher (tested on 8.2, 8.3 and 8.4)
 - WordPress 6.5 or higher
-- WooCommerce 8.2 or higher (tested up to 10.9)
+- WooCommerce 8.2 or higher (tested up to 11.0)
+
+The plugin is compatible with WooCommerce High-Performance Order Storage (HPOS), and works with
+either the legacy or the high-performance order tables.
 
 
 ## Prerequisites
@@ -94,6 +97,15 @@ Refunds are issued from the WooCommerce order screen (**Order → Refund → Ref
 
 The payment scheme reported by AXS (e.g. `VISA`, `MASTERCARD`, `PAYNOW`) is stored on the order in the `_axs_payment_scheme` meta field.
 
+## Logging
+
+The plugin logs through WooCommerce's logger. View entries under **WooCommerce → Status → Logs**, choosing the log source `axs-checkout`. Files are stored in `wp-content/uploads/wc-logs/`, which WooCommerce protects from public access.
+
+### Upgrading from 1.2.4 or earlier — remove the old log directory
+
+Versions up to 1.2.4 wrote logs to `wp-content/axs-logs/`. That directory has no access protection, so on many servers its files could be downloaded by anyone who knew or guessed the URL. Version 1.2.5 no longer writes there.
+
+**After updating, delete the `wp-content/axs-logs/` directory** (via SFTP or your host's file manager). The plugin does not delete it automatically, so that you can review the contents first. If any log files were readable on your server, treat the values inside them as exposed.
 
 ## Terms & Conditions
 

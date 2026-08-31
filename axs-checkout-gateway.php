@@ -7,12 +7,12 @@
  * Author URI: https://axs.com.sg/business/axs-checkout/
  * Developer: AXS Pte Ltd​
  * Developer URI: https://axs.com.sg/business/axs-checkout/
- * Version: 1.2.4
+ * Version: 1.2.5
  * Requires at least: 6.5
  * Requires PHP: 8.2
  * Requires Plugins: woocommerce
  * WC requires at least: 8.2
- * WC tested up to: 10.9
+ * WC tested up to: 11.0
  * License: GNU General Public License v3.0
  * License URI: http://www.gnu.org/licenses/gpl-3.0.html
  */
@@ -33,6 +33,25 @@ function woocommerce_extension_template_missing_wc_notice()
 {
     /* translators: %s WC download URL link. */
     echo '<div class="error"><p><strong>' . sprintf(esc_html__('WooCommerce AXS Checkout Payment Gateway requires WooCommerce to be installed and active. You can download %s here.', 'woocommerce-extension-template'), '<a href="https://woocommerce.com/" target="_blank">WooCommerce</a>') . '</strong></p></div>';
+}
+
+/*
+ * Declare compatibility with WooCommerce High-Performance Order Storage (HPOS).
+ *
+ * The gateway reads and writes orders only through WooCommerce's order CRUD
+ * (wc_get_order(), $order->update_meta_data(), $order->save()), which works
+ * against both the legacy post tables and the HPOS custom order tables. Without
+ * this declaration WooCommerce lists the plugin as incompatible on HPOS stores
+ * and can block merchants from enabling the feature.
+ *
+ * @since 1.2.5
+ */
+add_action('before_woocommerce_init', 'axs_checkout_declare_hpos_compatibility');
+function axs_checkout_declare_hpos_compatibility()
+{
+    if (class_exists('Automattic\\WooCommerce\\Utilities\\FeaturesUtil')) {
+        \Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility('custom_order_tables', __FILE__, true);
+    }
 }
 
 /*
@@ -344,32 +363,81 @@ function axs_checkout_init_gateway_class()
         }
 
         /**
-         * Log data to a file with timestamp
-         * 
-         * @param string $prefix The prefix for the log file name
-         * @param mixed $data The data to log
-         * @param string $suffix Optional suffix for the log file name
-         * @return string The path to the created log file
+         * Log data.
+         *
+         * Writes through WooCommerce's own logger (WC_Logger) so entries land in
+         * `wp-content/uploads/wc-logs/`, which WooCommerce protects from public access
+         * (deny rules plus a hash suffix in the filename) and which merchants can read
+         * under WooCommerce → Status → Logs.
+         *
+         * Earlier versions wrote plain .txt files to `wp-content/axs-logs/`. That directory
+         * has no access protection, so on most servers the log files were readable by anyone
+         * who requested their URL. Logs can contain payment details, so they must never be
+         * written somewhere web-accessible.
+         *
+         * If WC_Logger is unavailable for any reason, fall back to the legacy directory —
+         * but harden it first (index.php + .htaccess) so the files are not exposed.
+         *
+         * @param string $prefix Identifies the kind of event (used as the log entry prefix).
+         * @param mixed  $data   The data to log.
+         * @param string $suffix Optional extra identifier appended to the prefix.
+         * @return void
+         *
+         * @since 1.2.5 Logs now go to WooCommerce's protected log directory.
          */
         private function log_data($prefix, $data, $suffix = '')
         {
-            // Create a directory for logs if it doesn't exist
+            $label = $prefix . (!empty($suffix) ? '-' . $suffix : '');
+            $message = $label . ': ' . print_r($data, true);
+
+            if (function_exists('wc_get_logger')) {
+                $logger = wc_get_logger();
+                if ($logger) {
+                    $logger->debug($message, array('source' => 'axs-checkout'));
+                    return;
+                }
+            }
+
+            // Fallback: legacy directory, hardened against public access.
             $log_dir = WP_CONTENT_DIR . '/axs-logs';
             if (!file_exists($log_dir)) {
                 mkdir($log_dir, 0755, true);
             }
+            $this->protect_log_dir($log_dir);
 
-            // Create log file with timestamp
             $filename = $prefix . '-' . date('Y-m-d-H-i-s');
             if (!empty($suffix)) {
                 $filename .= '-' . $suffix;
             }
-            $log_file = $log_dir . '/' . $filename . '.txt';
 
-            // Write data to file
-            file_put_contents($log_file, print_r($data, true));
+            file_put_contents($log_dir . '/' . $filename . '.txt', print_r($data, true));
+        }
 
-            return $log_file;
+        /**
+         * Drop guard files into a log directory so its contents cannot be fetched over HTTP.
+         *
+         * `index.php` stops directory listings everywhere; `.htaccess` blocks direct file
+         * access on Apache. nginx ignores `.htaccess`, so on nginx the definitive protection
+         * is that logs go to WooCommerce's own log directory instead (see log_data()).
+         *
+         * @param string $log_dir Absolute path to the directory to protect.
+         * @return void
+         *
+         * @since 1.2.5
+         */
+        private function protect_log_dir($log_dir)
+        {
+            if (!is_dir($log_dir)) {
+                return;
+            }
+
+            if (!file_exists($log_dir . '/index.php')) {
+                file_put_contents($log_dir . '/index.php', "<?php\n// Silence is golden.\n");
+            }
+
+            if (!file_exists($log_dir . '/.htaccess')) {
+                file_put_contents($log_dir . '/.htaccess', "Order deny,allow\nDeny from all\n");
+            }
         }
 
         /**
@@ -449,7 +517,7 @@ function axs_checkout_init_gateway_class()
             $order->save();
 
             // Log order data using the new function
-            // $this->log_data('order', $params, $order_id);
+            // NOTE: do not log $params — it contains the client ID.
 
             // Return success and redirect to payment link
             return array(
@@ -694,7 +762,7 @@ function axs_checkout_init_gateway_class()
             ];
 
             // Log webhook request data using the new function
-            // $this->log_data('webhook', $webhook_data);
+            // NOTE: do not log $webhook_data — it contains the raw JWE token.
 
             // Initialize PaymentLinkGenerator
             $generator = new PaymentLinkGenerator();
@@ -729,7 +797,8 @@ function axs_checkout_init_gateway_class()
                 $jweToken = $generator->extractJWEFromPaymentLink($request_url);
             }
 
-            // $this->log_data('secret_key', $secret_key);
+            // NOTE: never log $secret_key (it is the JWE shared key) or the decrypted
+            // payload — both would write payment credentials/details to disk.
 
             if ($jweToken) {
                 // Now decrypt the extracted JWE token
@@ -744,8 +813,9 @@ function axs_checkout_init_gateway_class()
                     exit('Decryption exception');
                 }
 
-                // Log decrypted data
-                // $this->log_data('webhook-decrypted', $decrypted_data);
+                // NOTE: do not log $decrypted_data — it holds the full payment payload.
+                // To debug a webhook, log only the specific non-sensitive fields needed
+                // (e.g. merchantRef and status).
 
                 if ($decrypted_data['success']) {
                     // Verify the webhook data

@@ -1,5 +1,15 @@
 *** AXS Checkout Gateway for WooCommerce Changelog ***
 
+2026-08-22 - version 1.2.5
+- declare compatibility with WooCommerce High-Performance Order Storage (HPOS); the plugin previously appeared under "Incompatible with WooCommerce features" on the Plugins screen, and could stop a store from enabling HPOS
+- no data changes were needed for HPOS: the plugin already reads and writes orders through WooCommerce's order API, which supports both the legacy and the high-performance order tables
+- security fix: plugin logs were written to wp-content/axs-logs/, a directory with no access protection — on many servers the log files could be downloaded by anyone who requested their URL
+- logs now go through WooCommerce's own logger, into the protected wp-content/uploads/wc-logs/ directory, and can be read under WooCommerce → Status → Logs (log source: axs-checkout)
+- if WooCommerce's logger is unavailable, the previous directory is still used as a fallback but is now hardened with index.php and .htaccess guard files
+- removed the commented-out debug lines that logged the client secret, the raw JWE token, and the full decrypted webhook payload, so they cannot be enabled by accident; replaced with notes explaining why those values must never be logged
+- no change to checkout, webhook, refund, or void behaviour
+- merchants who previously had logs written to wp-content/axs-logs/ should delete that directory after updating (see README)
+
 2026-07-30 - version 1.2.4
 - remove the "AXS reversal type:" label from the reversal notice in the refund panel; each message now begins directly with the outcome ("Void", "Refund", or "Not available")
 - no change to refund or void behaviour, or to when a reversal is treated as a Void rather than a Refund
