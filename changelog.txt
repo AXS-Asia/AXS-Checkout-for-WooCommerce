@@ -1,5 +1,19 @@
 *** AXS Checkout Gateway for WooCommerce Changelog ***
 
+2026-12-22 - version 1.3.0
+- new: payment status check. If AXS's payment notification does not reach the site (for example because a server firewall such as Mod_Security rejects it), the plugin now asks AXS directly whether the order was paid, using AXS's Transaction Query API. Previously such orders stayed unpaid and were cancelled at WooCommerce's stock-hold time limit even though the customer had paid
+- the check runs when the customer returns to the order-received page, just before WooCommerce cancels an unpaid order, 15 minutes / 2 hours / 24 hours after checkout, and on demand from the new "Check payment with AXS" order action
+- a check only marks an order paid, or places it on hold for review when something does not match (amount, currency, response code, or a void or refund at AXS); it never fails or cancels an order. AXS records dated before the order was created are ignored, so a reused order number (for example after a site rebuild) can never confirm the wrong order
+- an order cancelled by WooCommerce's time limit is restored if the customer pays afterwards; orders cancelled by a person are not changed
+- the payment date of an order confirmed by a check is AXS's payment time, so Void (same day) and Refund (later) are chosen correctly
+- the payment notification and the check share a per-order lock, so an order can never be completed twice; a notification that arrives while the order is locked gets HTTP 503 and is retried by AXS
+- admin warning when AXS's payment notifications appear not to be reaching the site, and when the check itself is failing (for example wrong credentials)
+- if AXS cannot be reached, an unpaid order's cancellation is held back for at most 3 runs of WooCommerce's cancel job, then it is cancelled as before
+- the note added when a notification arrives for an order already paid now reads "payment notification received; order already marked paid, no change"
+- correct the refund window shown in the refund panel and README: AXS accepts refunds for up to 180 days after payment, not 30 (wording only; the plugin never enforced a limit)
+- declare WooCommerce tested up to 11.4
+- no change to how checkout, refunds or voids work; no settings to change when updating
+
 2026-08-22 - version 1.2.5
 - declare compatibility with WooCommerce High-Performance Order Storage (HPOS); the plugin previously appeared under "Incompatible with WooCommerce features" on the Plugins screen, and could stop a store from enabling HPOS
 - no data changes were needed for HPOS: the plugin already reads and writes orders through WooCommerce's order API, which supports both the legacy and the high-performance order tables

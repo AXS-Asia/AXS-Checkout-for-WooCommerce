@@ -12,9 +12,9 @@ Easily accept secure online payments with the AXS Checkout plugin for WooCommerc
 
 ## Requirements
 
-- PHP 8.2 or higher (tested on 8.2, 8.3 and 8.4)
+- PHP 8.2 or higher (tested on 8.2, 8.3, 8.4 and 8.5)
 - WordPress 6.5 or higher
-- WooCommerce 8.2 or higher (tested up to 11.0)
+- WooCommerce 8.2 or higher (tested up to 11.4)
 
 The plugin is compatible with WooCommerce High-Performance Order Storage (HPOS), and works with
 either the legacy or the high-performance order tables.
@@ -87,12 +87,36 @@ Once configured, customers will be able to pay using AXS Checkout during the che
 
 Your WooCommerce store is now ready to accept payments using AXS Checkout. Whether you're testing or going live, we’ve got you covered.
 
+## How payments are confirmed
+
+When a customer pays, AXS sends a payment notification to your site at `/wc-api/axs_checkout`, and the order is marked paid straight away. This is the normal route.
+
+Since version 1.3.0 the plugin also has a backup: if the notification has not arrived, it asks AXS directly whether the order was paid (AXS's Transaction Query API). It does this:
+
+- when the customer returns to your site after paying (the order-received page),
+- just before WooCommerce cancels an unpaid order at the end of its stock-hold time limit,
+- 15 minutes, 2 hours and 24 hours after checkout, for orders still unpaid,
+- when you choose **Check payment with AXS** from the **Order actions** list on the order screen.
+
+The backup check only ever marks an order paid, or places it **On hold** for you to review (for example if the amount AXS reports does not match the order). It never fails or cancels an order. Orders confirmed this way carry an order note saying so. An order that WooCommerce cancelled at its time limit is restored if the customer pays afterwards; an order you cancelled yourself is not changed.
+
+No setup is needed: the check uses the same Payment Link, Client ID and Secret as checkout.
+
+## Troubleshooting: paid at AXS, but pending or cancelled in WooCommerce
+
+This means AXS's payment notifications are not reaching your site. The most common cause is a firewall or security module on the web server (for example Mod_Security) rejecting AXS's requests, often with an HTTP **406** or **403** error.
+
+- If it keeps happening, the plugin shows a warning in your WordPress admin: *"AXS's payment notifications aren't reaching this site."*
+- Ask your web host to allow requests to `/wc-api/axs_checkout` through their firewall. Excluding that one address from the blocking rule is enough; the rest of the site can stay protected.
+- To fix an affected order, open it and choose **Check payment with AXS** from **Order actions**. Do this soon after the payment: AXS may no longer return payments that are more than about a day old. For an older order, check the AXS merchant portal instead.
+- Logs are under **WooCommerce → Status → Logs** (source `axs-checkout`).
+
 ## Refunds & Voids
 
 Refunds are issued from the WooCommerce order screen (**Order → Refund → Refund via AXS Checkout**). The plugin automatically picks the correct AXS operation and shows which one applies in a notice in the refund panel, just below the **Refund amount** and **Reason for refund** fields:
 
 - **Same day as payment (Singapore time):** a **full** refund is processed as an AXS **Void**. Partial refunds are not possible on the payment day — they become available from the next day.
-- **After the payment day:** processed as an AXS **Refund**. Full and partial refunds are supported, up to 30 days after payment. Multiple partial refunds are allowed up to the original amount.
+- **After the payment day:** processed as an AXS **Refund**. Full and partial refunds are supported, up to 180 days after payment. Multiple partial refunds are allowed up to the original amount.
 - **QR payments (PayNow, Alipay, WeChat Pay):** AXS does not support void/refund for QR payments, so the "Refund via AXS Checkout" option is not offered for these orders. Use WooCommerce's **Refund manually** to record the refund and reimburse the customer outside AXS. Developers can adjust which payment schemes are treated as QR via the `axs_checkout_qr_schemes` filter.
 
 The payment scheme reported by AXS (e.g. `VISA`, `MASTERCARD`, `PAYNOW`) is stored on the order in the `_axs_payment_scheme` meta field.

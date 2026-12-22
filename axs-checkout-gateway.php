@@ -7,12 +7,12 @@
  * Author URI: https://axs.com.sg/business/axs-checkout/
  * Developer: AXS Pte Ltd​
  * Developer URI: https://axs.com.sg/business/axs-checkout/
- * Version: 1.2.5
+ * Version: 1.3.0
  * Requires at least: 6.5
  * Requires PHP: 8.2
  * Requires Plugins: woocommerce
  * WC requires at least: 8.2
- * WC tested up to: 11.0
+ * WC tested up to: 11.4
  * License: GNU General Public License v3.0
  * License URI: http://www.gnu.org/licenses/gpl-3.0.html
  */
@@ -23,6 +23,7 @@ if (! defined('ABSPATH')) {
 
 // Include the PaymentLinkGenerator class
 require_once plugin_dir_path(__FILE__) . 'payment_link_generator.php';
+require_once plugin_dir_path(__FILE__) . 'includes/class-wc-axs-payment-status.php';
 
 /**
  * WooCommerce fallback notice.
@@ -204,7 +205,7 @@ function axs_checkout_init_gateway_class()
                 $op = $this->get_refund_operation_label($order);
                 $msg = ('Void' === $op)
                     ? '<strong>Void</strong> (same-day, Singapore time). Full refunds processed on the same day (Singapore Time, SGT) will be treated as void transactions. Partial refunds can only be processed from the following day onwards.'
-                    : '<strong>Refund</strong> (after same-day, Singapore time). Both full and partial refunds are supported for up to 30 days from the transaction date (Singapore Time, SGT).';
+                    : '<strong>Refund</strong> (after same-day, Singapore time). Both full and partial refunds are supported for up to 180 days from the transaction date (Singapore Time, SGT).';
             }
 
             // Hidden template — admin JS clones this into the refund panel.
@@ -516,6 +517,12 @@ function axs_checkout_init_gateway_class()
             $order->set_payment_method_title('AXS Checkout');
             $order->save();
 
+            // Backup for a lost AXS payment notification: check with AXS later
+            // if the order is still unpaid (see WC_AXS_Payment_Check).
+            if (class_exists('WC_AXS_Payment_Check')) {
+                WC_AXS_Payment_Check::schedule($order->get_id());
+            }
+
             // Log order data using the new function
             // NOTE: do not log $params — it contains the client ID.
 
@@ -541,6 +548,42 @@ function axs_checkout_init_gateway_class()
                 : 'https://merchant.axsasia.com';
 
             return apply_filters('axs_checkout_api_host', $host, $this->testmode);
+        }
+
+        /**
+         * Settings for AXS's Transaction Query API, used by the payment status check.
+         *
+         * The merchantLinkId is the last path segment of the configured Payment
+         * Link, e.g. https://checkout.svc.uat.pay.axs.com.sg/hpp/checkout/LTS5DKOUGQ
+         * gives LTS5DKOUGQ. The host is overridable via `axs_checkout_query_host`.
+         *
+         * @return array|null ['host', 'link_id', 'client_id', 'secret'], or null if incomplete.
+         * @since 1.3.0
+         */
+        public function get_query_settings()
+        {
+            $link = trim((string) ($this->testmode ? $this->get_option('test_merchant_link') : $this->get_option('merchant_link')));
+            $client_id = (string) ($this->testmode ? $this->get_option('test_client_key') : $this->get_option('client_key'));
+            $secret = (string) ($this->testmode ? $this->get_option('test_Secret_key') : $this->get_option('Secret_key'));
+
+            $path = (string) parse_url($link, PHP_URL_PATH);
+            $segments = array_values(array_filter(explode('/', $path), 'strlen'));
+            $link_id = $segments ? (string) end($segments) : '';
+
+            if ($link_id === '' || !preg_match('/^[A-Za-z0-9_-]+$/', $link_id) || $client_id === '' || $secret === '') {
+                return null;
+            }
+
+            $host = $this->testmode
+                ? 'https://member.uat.pay.axs.com.sg'
+                : 'https://payment.axsasia.com';
+
+            return array(
+                'host' => apply_filters('axs_checkout_query_host', $host, $this->testmode),
+                'link_id' => $link_id,
+                'client_id' => $client_id,
+                'secret' => $secret,
+            );
         }
 
         /**
@@ -834,6 +877,10 @@ function axs_checkout_init_gateway_class()
                         exit('Order not found - acknowledged');
                     }
 
+                    // A notification from AXS got through: the merchant warning about
+                    // missed notifications is recalculated.
+                    WC_AXS_Payment_Check::notification_received();
+
                     // Verify the payment status
                     if (isset($decrypted_data['payload']['status'])) {
                         switch ($decrypted_data['payload']['status']) {
@@ -846,7 +893,9 @@ function axs_checkout_init_gateway_class()
                                 // 0) Idempotency: if the order is already paid, don't process
                                 //    this SUCCESS again (AXS may retry webhook delivery).
                                 if ($order->is_paid()) {
-                                    $order->add_order_note('AXS Checkout sent SUCCESS for an order already marked paid — ignored (duplicate webhook).');
+                                    $order->update_meta_data('_axs_notified', 'yes');
+                                    $order->save();
+                                    $order->add_order_note('AXS Checkout payment notification received; order already marked paid, no change.');
                                     break;
                                 }
 
@@ -902,20 +951,40 @@ function axs_checkout_init_gateway_class()
                                     break;
                                 }
 
-                                // All checks passed — complete the payment.
+                                // All checks passed — complete the payment, under the per-order
+                                // lock shared with the payment status check, so the two can never
+                                // both complete the same order.
+                                $order_id = $order->get_id();
+                                if (!WC_AXS_Payment_Check::lock_wait($order_id, 5)) {
+                                    // Busy: ask AXS to send this notification again.
+                                    status_header(503);
+                                    exit('Order busy, retry');
+                                }
+                                $order = WC_AXS_Payment_Check::fresh_order($order_id);
+                                if (!$order) {
+                                    WC_AXS_Payment_Check::unlock($order_id);
+                                    status_header(200);
+                                    exit('Order not found - acknowledged');
+                                }
+                                $order->update_meta_data('_axs_notified', 'yes');
+                                if ($order->is_paid()) {
+                                    $order->save();
+                                    $order->add_order_note('AXS Checkout payment notification received; order already marked paid, no change.');
+                                    WC_AXS_Payment_Check::unlock($order_id);
+                                    break;
+                                }
                                 $transaction_ref = $payload['transactionRef'] ?? '';
-                                // Persist the AXS transaction ref so refunds/voids can reference it later.
-                                if (!empty($transaction_ref)) {
-                                    $order->update_meta_data('_axs_transaction_ref', $transaction_ref);
+                                // Saves the AXS transaction ref (for refunds/voids) and the payment
+                                // scheme (AXS has no void/refund for QR schemes), then completes.
+                                try {
+                                    $completed = WC_AXS_Payment_Check::complete_payment($order, $payload, 'notification');
+                                } finally {
+                                    WC_AXS_Payment_Check::unlock($order_id);
                                 }
-                                // Persist the payment scheme: void/refund availability depends on
-                                // it (AXS does not support void/refund for QR schemes).
-                                $payment_scheme = isset($payload['paymentScheme']) ? strtoupper(trim((string) $payload['paymentScheme'])) : '';
-                                if ($payment_scheme !== '') {
-                                    $order->update_meta_data('_axs_payment_scheme', $payment_scheme);
+                                if (!$completed) {
+                                    $order->add_order_note('AXS Checkout: AXS reported this payment as successful, but WooCommerce did not mark the order paid (another plugin may have stopped it). Please check the order.');
+                                    break;
                                 }
-                                $order->save();
-                                $order->payment_complete($transaction_ref);
                                 $order->add_order_note(sprintf(
                                     'AXS Checkout payment completed successfully. Amount: %s %s. Transaction ID: %s',
                                     $payload['amount'] ?? 'N/A',
@@ -931,8 +1000,27 @@ function axs_checkout_init_gateway_class()
                                     $order->add_order_note('AXS Checkout sent DECLINED for an order already marked paid — ignored (out-of-order or duplicate webhook).');
                                     break;
                                 }
-                                // Payment failed
-                                $order->update_status('failed', 'AXS Checkout payment failed.');
+                                // Under the same lock as completion, so a decline for an earlier
+                                // attempt can't overwrite a payment confirmed a moment ago.
+                                $order_id = $order->get_id();
+                                if (!WC_AXS_Payment_Check::lock_wait($order_id, 5)) {
+                                    status_header(503);
+                                    exit('Order busy, retry');
+                                }
+                                try {
+                                    $order = WC_AXS_Payment_Check::fresh_order($order_id);
+                                    if (!$order || $order->is_paid()) {
+                                        if ($order) {
+                                            $order->add_order_note('AXS Checkout sent DECLINED for an order already marked paid — ignored (out-of-order or duplicate webhook).');
+                                        }
+                                        break;
+                                    }
+                                    // Payment failed
+                                    $order->update_meta_data('_axs_notified', 'yes');
+                                    $order->update_status('failed', 'AXS Checkout payment failed.');
+                                } finally {
+                                    WC_AXS_Payment_Check::unlock($order_id);
+                                }
                                 $order->add_order_note(sprintf(
                                     'AXS Checkout payment failed. Amount: %s %s. Transaction ID: %s',
                                     $decrypted_data['payload']['amount'] ?? 'N/A',
@@ -983,4 +1071,9 @@ function axs_checkout_init_gateway_class()
             }
         }
     }
+
+    // Payment status check (backup for AXS payment notifications). Registered
+    // here, after the gateway class exists, because it needs WooCommerce.
+    require_once plugin_dir_path(__FILE__) . 'includes/class-wc-axs-payment-check.php';
+    WC_AXS_Payment_Check::init();
 }

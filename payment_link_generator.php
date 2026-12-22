@@ -174,6 +174,77 @@ class PaymentLinkGenerator
     }
 
     /**
+     * Look up every AXS transaction recorded for a merchant reference
+     * (AXS Transaction Query API).
+     *
+     * Like Void/Refund, this is an HTTP GET with the encrypted request in the
+     * ?data= query string, and the response body is itself a JWE that decrypts
+     * (with the same secret) to a JSON array of transaction records, newest
+     * first. An unknown reference returns an empty array.
+     *
+     * @param string $apiHost        Base host, e.g. https://member.uat.pay.axs.com.sg
+     * @param string $merchantLinkId Last path segment of the merchant's Payment Link
+     * @param string $clientId       Merchant client ID (used as JWE kid)
+     * @param string $secretKey      Merchant secret (JWE shared key)
+     * @param string $merchantRef    The merchant reference sent at checkout (the order ID)
+     * @param int    $timeout        Request timeout in seconds
+     * @return array ['ok' => bool, 'records' => array, 'error' => string,
+     *                'kind' => '' | 'transient' (worth retrying) | 'config' (settings or response problem)]
+     */
+    public function queryTransactions(string $apiHost, string $merchantLinkId, string $clientId, string $secretKey, string $merchantRef, int $timeout = 8): array
+    {
+        $fail = function (string $kind, string $error): array {
+            return array('ok' => false, 'records' => array(), 'error' => $error, 'kind' => $kind);
+        };
+
+        try {
+            if ($merchantLinkId === '' || !preg_match('/^[A-Za-z0-9_-]+$/', $merchantLinkId)) {
+                return $fail('config', 'Invalid payment link ID.');
+            }
+
+            $jwe = $this->encryptSensitiveData(json_encode(array('merchantRef' => $merchantRef)), 1000, $secretKey, $clientId);
+            $url = rtrim($apiHost, '/') . '/api/hpp/v3/transaction/' . rawurlencode($merchantLinkId) . '?data=' . rawurlencode($jwe);
+
+            $response = wp_remote_get($url, array(
+                'headers' => array('Accept' => '*/*'),
+                'timeout' => $timeout,
+            ));
+
+            if (is_wp_error($response)) {
+                return $fail('transient', $response->get_error_message());
+            }
+
+            $code = (int) wp_remote_retrieve_response_code($response);
+            $body = trim((string) wp_remote_retrieve_body($response));
+
+            if ($code >= 500 || $code === 429 || $code === 408) {
+                return $fail('transient', 'AXS returned HTTP ' . $code . '.');
+            }
+
+            if ($code !== 200) {
+                return $fail('config', 'AXS returned HTTP ' . $code . '.');
+            }
+
+            if ($body === '') {
+                return $fail('transient', 'Empty response body from AXS.');
+            }
+
+            $decrypted = $this->decryptJWE($body, $secretKey);
+            if (empty($decrypted['success'])) {
+                return $fail('config', 'Could not decrypt AXS response: ' . ($decrypted['error'] ?? 'unknown'));
+            }
+
+            if (!is_array($decrypted['payload']) || !array_is_list($decrypted['payload'])) {
+                return $fail('config', 'Unexpected AXS response format.');
+            }
+
+            return array('ok' => true, 'records' => $decrypted['payload'], 'error' => '', 'kind' => '');
+        } catch (\Throwable $e) {
+            return $fail('config', $e->getMessage());
+        }
+    }
+
+    /**
      * Call the AXS Void or Refund API.
      *
      * IMPORTANT: these endpoints are called with HTTP GET (with the encrypted
